@@ -1,4 +1,5 @@
 # runtime artifacts - never commit these
+*.log
 index.log
 *.geojson
 *.jsonl
