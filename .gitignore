@@ -1,0 +1,9 @@
+# runtime artifacts - never commit these
+index.log
+*.geojson
+*.jsonl
+*.json
+.cache/
+__pycache__/
+*.pyc
+.gallery/
