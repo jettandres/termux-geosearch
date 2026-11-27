@@ -290,7 +290,7 @@ def build_gallery(hits, label, args):
     return index_path, "%s/%s/" % (GALLERY_DIRNAME, slug)
 
 
-def serve_gallery(subdir, port):
+def serve_gallery(subdir, port, open_browser=True):
     handler = functools.partial(http.server.SimpleHTTPRequestHandler,
                                 directory=GALLERY_ROOT)
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
@@ -301,6 +301,16 @@ def serve_gallery(subdir, port):
     print("  tip: run 'termux-wake-lock' in another session so Android", file=sys.stderr)
     print("       doesn't kill the server when you switch to the browser", file=sys.stderr)
     print("=" * 60, file=sys.stderr)
+
+    # the socket is already listening, so it is safe to launch the browser now
+    if open_browser:
+        for tool, arg in (("termux-clipboard-set", url), ("termux-open-url", url)):
+            if shutil.which(tool):
+                try:
+                    subprocess.Popen([tool, arg], stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+                except Exception:
+                    pass
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -387,7 +397,7 @@ def cmd_near(args):
         index_path, subdir = build_gallery(hits, label, args)
         print("gallery: %s" % index_path, file=sys.stderr)
         if not args.no_serve:
-            serve_gallery(subdir, pick_port(args.port))
+            serve_gallery(subdir, pick_port(args.port), open_browser=not args.no_open)
 
 
 def main():
@@ -411,6 +421,8 @@ def main():
     b.add_argument("--no-serve", action="store_true",
                    help="with --web: generate the page but don't start the server")
     b.add_argument("--port", type=int, default=8765, help="with --web: port (default 8765)")
+    b.add_argument("--no-open", action="store_true",
+                   help="with --web: don't auto-open the browser/clipboard")
     b.set_defaults(func=cmd_near)
 
     args = ap.parse_args()
