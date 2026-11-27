@@ -9,11 +9,18 @@ No accounts, no uploads. Coordinates of your photos never leave the device;
 only the place-name string you ask about is sent to Nominatim.
 """
 import argparse
+import concurrent.futures
 import csv
+import functools
 import glob
+import html
+import http.server
 import json
 import math
 import os
+import re
+import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -23,7 +30,13 @@ import urllib.request
 CACHE = os.path.expanduser("~/.cache/photo-geosearch")
 INDEX = os.path.join(CACHE, "index.jsonl")
 GEOCACHE = os.path.join(CACHE, "geocode.json")
+THUMB_CACHE = os.path.join(CACHE, "thumbs")
 DEFAULT_ROOTS = ["/storage/emulated/0/DCIM", "/storage/emulated/0/Pictures"]
+# gallery pages are served from shared storage root so <a href> reaches originals;
+# ".geosearch" is dot-prefixed so MediaStore/gallery apps ignore the scratch files
+GALLERY_ROOT = "/storage/emulated/0"
+GALLERY_DIRNAME = ".geosearch"
+VIDEO_EXT = {".mp4", ".mov", ".3gp", ".m4v"}
 EXTS = "jpg jpeg heic heif png webp dng tif tiff mp4 mov 3gp".split()
 # Nominatim policy: identify yourself, stay under 1 req/sec.
 UA = "termux-photo-geosearch/1.0 (personal single-user tool)"
@@ -169,6 +182,133 @@ def fmt_dist(km):
     return "%.0f m" % (km * 1000) if km < 1 else "%.2f km" % km
 
 
+def thumb_for(path):
+    """Extract the embedded EXIF thumbnail (fast, ~9KB) with a global cache."""
+    base = os.path.basename(path)
+    cached = os.path.join(THUMB_CACHE, base)
+    if os.path.exists(cached) and os.path.getsize(cached) > 0:
+        return cached
+    try:
+        r = subprocess.run(["exiftool", "-q", "-b", "-ThumbnailImage", path],
+                           capture_output=True, env=exiftool_env(), timeout=30)
+        if r.returncode == 0 and r.stdout[:2] == b"\xff\xd8":
+            os.makedirs(THUMB_CACHE, exist_ok=True)
+            with open(cached, "wb") as f:
+                f.write(r.stdout)
+            return cached
+    except Exception:
+        pass
+    return None
+
+
+def pick_port(preferred):
+    for p in range(preferred, preferred + 50):
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", p))
+                return p
+            except OSError:
+                continue
+    return 0
+
+
+PAGE_CSS = """
+*{box-sizing:border-box}
+body{margin:0;background:#0f0f10;color:#e8e8e8;
+     font:14px/1.4 system-ui,-apple-system,sans-serif}
+header{position:sticky;top:0;z-index:5;padding:12px 14px;background:#1a1a1cf2;
+       border-bottom:1px solid #2c2c2e;backdrop-filter:blur(8px)}
+h1{margin:0 0 3px;font-size:15px;font-weight:600}
+.meta{color:#8e8e93;font-size:12px}
+.grid{display:grid;gap:6px;padding:6px;
+      grid-template-columns:repeat(auto-fill,minmax(150px,1fr))}
+.t{position:relative;aspect-ratio:16/9;background:#1c1c1e;border-radius:7px;
+   overflow:hidden;display:block}
+.t img{width:100%;height:100%;object-fit:cover;display:block}
+.t .cap{position:absolute;left:0;right:0;bottom:0;padding:3px 6px;
+        font-size:10px;color:#fff;background:linear-gradient(transparent,#000c)}
+.vid{width:100%;height:100%;display:flex;align-items:center;justify-content:center;
+     font-size:22px;background:#242426;color:#8e8e93}
+"""
+
+
+def build_gallery(hits, label, args):
+    """Write an HTML contact sheet. Returns (index_path, url_subdir)."""
+    slug = re.sub(r"[^a-z0-9]+", "-", (args.place or "coords").lower()).strip("-")[:40]
+    slug = "%s-r%g" % (slug or "search", args.radius)
+    outdir = os.path.join(GALLERY_ROOT, GALLERY_DIRNAME, slug)
+    thumbdir = os.path.join(outdir, "thumbs")
+    os.makedirs(thumbdir, exist_ok=True)
+    for old in glob.glob(os.path.join(thumbdir, "*")):
+        os.remove(old)
+
+    # extract thumbnails in parallel - per-file exiftool, ~0.2s each
+    jobs = [(d, r) for d, r in hits if os.path.splitext(r["p"])[1].lower() not in VIDEO_EXT]
+    print("extracting %d thumbnail(s)..." % len(jobs), file=sys.stderr)
+    extracted = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futs = {pool.submit(thumb_for, r["p"]): r["p"] for _, r in jobs}
+        for fut in concurrent.futures.as_completed(futs):
+            src = fut.result()
+            if src:
+                dst = os.path.join(thumbdir, os.path.basename(src))
+                if not os.path.exists(dst):
+                    shutil.copyfile(src, dst)
+                extracted[futs[fut]] = dst
+
+    tiles = []
+    for d, r in hits:
+        href = urllib.parse.quote(os.path.relpath(r["p"], GALLERY_ROOT))
+        when = r["t"].replace(":", "-", 2)[:16] if r["t"] else ""
+        cap = "%s &middot; %s" % (fmt_dist(d), when)
+        if os.path.splitext(r["p"])[1].lower() in VIDEO_EXT:
+            inner = '<div class="vid">&#9654;</div>'
+        elif r["p"] in extracted:
+            inner = '<img loading="lazy" src="thumbs/%s" alt="">' % urllib.parse.quote(
+                os.path.basename(extracted[r["p"]]))
+        else:
+            inner = '<img loading="lazy" src="/%s" alt="">' % href
+        tiles.append('<a class="t" href="/%s" target="_blank" rel="noopener">%s'
+                     '<span class="cap">%s</span></a>' % (href, inner, cap))
+
+    page = """<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>%(title)s</title><style>%(css)s</style></head><body>
+<header><h1>%(title)s</h1><div class="meta">%(count)d photo(s) &middot; within %(radius)g km &middot;
+%(nthumb)d thumbnails &middot; tap a tile for full size</div></header>
+<div class="grid">%(tiles)s</div></body></html>""" % {
+        "title": html.escape(label)[:110],
+        "css": PAGE_CSS,
+        "count": len(hits),
+        "radius": args.radius,
+        "nthumb": len(extracted),
+        "tiles": "\n".join(tiles),
+    }
+    index_path = os.path.join(outdir, "index.html")
+    with open(index_path, "w") as f:
+        f.write(page)
+    return index_path, "%s/%s/" % (GALLERY_DIRNAME, slug)
+
+
+def serve_gallery(subdir, port):
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler,
+                                directory=GALLERY_ROOT)
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
+    url = "http://127.0.0.1:%d/%s" % (port, subdir)
+    print("\n" + "=" * 60, file=sys.stderr)
+    print("serving %s\n  -> %s" % (GALLERY_ROOT, url), file=sys.stderr)
+    print("  (loopback only; Ctrl-C to stop)", file=sys.stderr)
+    print("  tip: run 'termux-wake-lock' in another session so Android", file=sys.stderr)
+    print("       doesn't kill the server when you switch to the browser", file=sys.stderr)
+    print("=" * 60, file=sys.stderr)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nstopped", file=sys.stderr)
+    finally:
+        httpd.server_close()
+
+
 def cmd_near(args):
     if args.latlon:
         lat, lon = [float(x) for x in args.latlon.split(",")]
@@ -243,6 +383,12 @@ def cmd_near(args):
         print("\n-> %s (%d points)  open in Organic Maps / geojson.io" %
               (args.geojson, len(feats)), file=sys.stderr)
 
+    if args.web:
+        index_path, subdir = build_gallery(hits, label, args)
+        print("gallery: %s" % index_path, file=sys.stderr)
+        if not args.no_serve:
+            serve_gallery(subdir, pick_port(args.port))
+
 
 def main():
     ap = argparse.ArgumentParser(description="search local photos by place name")
@@ -260,6 +406,11 @@ def main():
     b.add_argument("--limit", type=int, default=0, help="max results")
     b.add_argument("--paths", action="store_true", help="show full file paths")
     b.add_argument("--geojson", help="write results to a GeoJSON file")
+    b.add_argument("--web", action="store_true",
+                   help="build an HTML contact sheet and serve it on 127.0.0.1")
+    b.add_argument("--no-serve", action="store_true",
+                   help="with --web: generate the page but don't start the server")
+    b.add_argument("--port", type=int, default=8765, help="with --web: port (default 8765)")
     b.set_defaults(func=cmd_near)
 
     args = ap.parse_args()
