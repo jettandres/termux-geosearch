@@ -1,4 +1,4 @@
-# geosearch
+# termux-geosearch
 
 Find local photos by place name, using only free OpenStreetMap services.
 
